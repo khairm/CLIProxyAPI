@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -589,32 +590,35 @@ func TestTriggerServerUpdateCancelsPendingTimerOnImmediate(t *testing.T) {
 	}
 	w.SetConfig(cfg)
 
-	w.serverUpdateMu.Lock()
-	w.serverUpdateLast = time.Now().Add(-(serverUpdateDebounce - 100*time.Millisecond))
-	w.serverUpdateMu.Unlock()
-	w.triggerServerUpdate(cfg)
-
-	if got := atomic.LoadInt32(&reloads); got != 0 {
-		t.Fatalf("expected no immediate reload, got %d", got)
-	}
-
-	w.serverUpdateMu.Lock()
-	if !w.serverUpdatePend || w.serverUpdateTimer == nil {
+	synctest.Test(t, func(t *testing.T) {
+		w.serverUpdateMu.Lock()
+		w.serverUpdateLast = time.Now().Add(-(serverUpdateDebounce - 100*time.Millisecond))
 		w.serverUpdateMu.Unlock()
-		t.Fatal("expected a pending server update timer")
-	}
-	w.serverUpdateLast = time.Now().Add(-(serverUpdateDebounce + 10*time.Millisecond))
-	w.serverUpdateMu.Unlock()
+		w.triggerServerUpdate(cfg)
 
-	w.triggerServerUpdate(cfg)
-	if got := atomic.LoadInt32(&reloads); got != 1 {
-		t.Fatalf("expected immediate reload once, got %d", got)
-	}
+		if got := atomic.LoadInt32(&reloads); got != 0 {
+			t.Fatalf("expected no immediate reload, got %d", got)
+		}
 
-	time.Sleep(250 * time.Millisecond)
-	if got := atomic.LoadInt32(&reloads); got != 1 {
-		t.Fatalf("expected pending timer to be cancelled, got %d reloads", got)
-	}
+		w.serverUpdateMu.Lock()
+		if !w.serverUpdatePend || w.serverUpdateTimer == nil {
+			w.serverUpdateMu.Unlock()
+			t.Fatal("expected a pending server update timer")
+		}
+		w.serverUpdateLast = time.Now().Add(-(serverUpdateDebounce + 10*time.Millisecond))
+		w.serverUpdateMu.Unlock()
+
+		w.triggerServerUpdate(cfg)
+		if got := atomic.LoadInt32(&reloads); got != 1 {
+			t.Fatalf("expected immediate reload once, got %d", got)
+		}
+
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		if got := atomic.LoadInt32(&reloads); got != 1 {
+			t.Fatalf("expected pending timer to be cancelled, got %d reloads", got)
+		}
+	})
 }
 
 func TestShouldDebounceRemove(t *testing.T) {
@@ -707,25 +711,6 @@ func TestReloadClientsCachesAuthHashes(t *testing.T) {
 	if len(w.lastAuthHashes) != 1 {
 		t.Fatalf("expected hash cache for one auth file, got %d", len(w.lastAuthHashes))
 	}
-}
-
-func TestReloadClientsLogsConfigDiffs(t *testing.T) {
-	tmpDir := t.TempDir()
-	oldCfg := &config.Config{AuthDir: tmpDir, Port: 1, Debug: false}
-	newCfg := &config.Config{AuthDir: tmpDir, Port: 2, Debug: true}
-
-	w := &Watcher{
-		authDir: tmpDir,
-		config:  oldCfg,
-	}
-	w.SetConfig(oldCfg)
-	w.oldConfigYaml, _ = yaml.Marshal(oldCfg)
-
-	w.clientsMutex.Lock()
-	w.config = newCfg
-	w.clientsMutex.Unlock()
-
-	w.reloadClients(false, nil, false)
 }
 
 func TestReloadClientsHandlesNilConfig(t *testing.T) {
@@ -833,13 +818,19 @@ func TestPersistAsyncErrorPaths(t *testing.T) {
 }
 
 func TestStopConfigReloadTimerSafeWhenNil(t *testing.T) {
-	w := &Watcher{}
-	w.stopConfigReloadTimer()
-	w.configReloadMu.Lock()
-	w.configReloadTimer = time.AfterFunc(10*time.Millisecond, func() {})
-	w.configReloadMu.Unlock()
-	time.Sleep(1 * time.Millisecond)
-	w.stopConfigReloadTimer()
+	synctest.Test(t, func(t *testing.T) {
+		w := &Watcher{}
+		w.stopConfigReloadTimer()
+		fired := false
+		w.configReloadTimer = time.AfterFunc(10*time.Millisecond, func() { fired = true })
+		time.Sleep(time.Millisecond)
+		w.stopConfigReloadTimer()
+		time.Sleep(10 * time.Millisecond)
+		synctest.Wait()
+		if fired || w.configReloadTimer != nil {
+			t.Fatal("expected config reload timer to be stopped and cleared")
+		}
+	})
 }
 
 func TestHandleEventRemovesAuthFile(t *testing.T) {
@@ -1031,9 +1022,11 @@ func TestHandleEventConfigChangeSchedulesReload(t *testing.T) {
 	}
 	w.SetConfig(&config.Config{AuthDir: authDir})
 
-	w.handleEvent(fsnotify.Event{Name: configPath, Op: fsnotify.Write})
-
-	time.Sleep(400 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		w.handleEvent(fsnotify.Event{Name: configPath, Op: fsnotify.Write})
+		time.Sleep(400 * time.Millisecond)
+		synctest.Wait()
+	})
 	if atomic.LoadInt32(&reloads) != 1 {
 		t.Fatalf("expected config change to trigger reload once, got %d", reloads)
 	}
@@ -1635,10 +1628,24 @@ func TestScheduleConfigReloadDebounces(t *testing.T) {
 	}
 	w.SetConfig(&config.Config{AuthDir: authDir})
 
-	w.scheduleConfigReload()
-	w.scheduleConfigReload()
+	synctest.Test(t, func(t *testing.T) {
+		w.scheduleConfigReload()
+		time.Sleep(configReloadDebounce / 2)
+		w.scheduleConfigReload()
+		time.Sleep(configReloadDebounce / 2)
+		synctest.Wait()
+		if atomic.LoadInt32(&reloads) != 0 || w.lastConfigHash != "" {
+			t.Fatal("config reloaded at the original deadline")
+		}
 
-	time.Sleep(400 * time.Millisecond)
+		time.Sleep(configReloadDebounce / 2)
+		synctest.Wait()
+		if atomic.LoadInt32(&reloads) != 1 || w.lastConfigHash == "" {
+			t.Fatal("expected one completed reload at the rescheduled deadline")
+		}
+		time.Sleep(400 * time.Millisecond)
+		synctest.Wait()
+	})
 
 	if atomic.LoadInt32(&reloads) != 1 {
 		t.Fatalf("expected single debounced reload, got %d", reloads)

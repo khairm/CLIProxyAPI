@@ -679,8 +679,9 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 	if got, _ := custom["display_name"].(string); got != "Custom Codex Model" {
 		t.Fatalf("custom display_name = %q, want Custom Codex Model", got)
 	}
-	if got := int(codexClientTestPriority(custom["priority"])); got != 129 {
-		t.Fatalf("custom priority = %v, want 129", custom["priority"])
+	wantPriority := codexClientTestMaxTemplatePriority(t) + 100
+	if got, ok := custom["priority"].(float64); !ok || got != float64(wantPriority) {
+		t.Fatalf("custom priority = %v, want %d", custom["priority"], wantPriority)
 	}
 	if got, _ := custom["description"].(string); got != "Custom model from registry" {
 		t.Fatalf("custom description = %q, want Custom model from registry", got)
@@ -736,15 +737,27 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 	}
 }
 
-func codexClientTestPriority(raw any) int {
-	switch value := raw.(type) {
-	case int:
-		return value
-	case float64:
-		return int(value)
-	default:
-		return -1
+func codexClientTestMaxTemplatePriority(t *testing.T) int {
+	t.Helper()
+	var catalog struct {
+		Models []struct {
+			Priority *int `json:"priority"`
+		} `json:"models"`
 	}
+	if err := json.Unmarshal(registry.GetCodexClientModelsJSON(), &catalog); err != nil {
+		t.Fatalf("parse Codex client model templates: %v", err)
+	}
+	maxPriority := 0
+	for i, model := range catalog.Models {
+		if model.Priority == nil {
+			t.Fatalf("missing priority in Codex model template %d", i)
+		}
+		maxPriority = max(maxPriority, *model.Priority)
+	}
+	if maxPriority == 0 {
+		t.Fatal("expected a positive priority in the Codex model templates")
+	}
+	return maxPriority
 }
 
 func assertCodexSupportedReasoningLevels(t *testing.T, model map[string]any, want []string) {
